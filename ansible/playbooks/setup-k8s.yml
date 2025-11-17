@@ -1,0 +1,168 @@
+---
+- name: Kubernetes Cluster Setup on RHEL 10
+  hosts: all
+  tasks: 
+    - name: Set hostname (master)
+      ansible.builtin.hostname:
+        name: master.cluster.local
+      when: inventory_hostname == "master.cluster.local"
+
+    - name: Set hostname (worker1)
+      ansible.builtin.hostname:
+        name: worker1.cluster.local
+      when: inventory_hostname == "worker1.cluster.local"
+
+    - name: Set hostname (worker2)
+      ansible.builtin.hostname:
+        name: worker2.cluster.local
+      when: inventory_hostname == "worker2.cluster.local"
+
+    - name: Update /etc/hosts with cluster entries
+      ansible.builtin.blockinfile:
+        path: /etc/hosts
+        block: |
+          192.168.0.210   master.cluster.local    master
+          192.168.0.211   worker1.cluster.local   worker1
+          192.168.0.212   worker2.cluster.local   worker2
+        marker: "# {mark} ANSIBLE MANAGED: K8s cluster hosts"
+      when: inventory_hostname in groups['all']
+
+    - name: Disable swap (required by kubeadm)
+      ansible.builtin.command: swapoff -a
+      when: ansible_swaptotal_mb > 0
+
+    - name: Disable swap in fstab
+      ansible.posix.mount:
+        path: swap
+        state: absent
+
+    - name: Load br_netfilter
+      community.general.modprobe:
+        name: br_netfilter
+        state: present
+
+    - name: Enable net.bridge.bridge-nf-call-iptables
+      ansible.posix.sysctl:
+        name: net.bridge.bridge-nf-call-iptables
+        value: '1'
+        sysctl_set: yes
+        state: present
+        reload: yes
+
+    - name: Enable net.ipv4.ip_forward
+      ansible.posix.sysctl:
+        name: net.ipv4.ip_forward
+        value: '1'
+        sysctl_set: yes
+        state: present
+        reload: yes
+
+    - name: Add Kubernetes repo
+      ansible.builtin.yum_repository:
+        name: kubernetes
+        description: Kubernetes
+        baseurl: https://pkgs.k8s.io/core:/stable:/v1.34/rpm/
+        gpgcheck: yes
+        gpgkey: https://pkgs.k8s.io/core:/stable:/v1.34/rpm/repodata/repomd.xml.key
+        enabled: yes
+
+    - name: Add containerd repo (for CRI runtime)
+      ansible.builtin.yum_repository:
+        name: containerd
+        description: containerd.io
+        baseurl: "https://download.docker.com/linux/centos/{{ ansible_distribution_major_version }}/x86_64/stable"
+        gpgcheck: yes
+        gpgkey: "https://download.docker.com/linux/centos/gpg"
+        enabled: yes
+
+    - name: Install containerd
+      ansible.builtin.dnf:
+        name: containerd.io
+        state: present
+
+    - name: Configure containerd for systemd cgroup driver
+      ansible.builtin.copy:
+        content: |
+          [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc]
+            [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc.options]
+              SystemdCgroup = true
+        dest: /etc/containerd/config.toml
+      notify: restart containerd
+
+    - name: Start and enable containerd
+      ansible.builtin.systemd:
+        name: containerd
+        state: started
+        enabled: yes
+
+    - name: Install containerd, kubeadm, kubelet, kubectl
+      ansible.builtin.dnf:
+        name:
+          - kubeadm
+          - kubelet
+          - kubectl
+        state: present
+        disable_gpg_check: no
+      notify: enable kubelet
+
+    - name: Configure containerd for systemd cgroup
+      ansible.builtin.copy:
+        content: |
+          [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc]
+            [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc.options]
+              SystemdCgroup = true
+        dest: /etc/containerd/config.toml
+      notify: restart containerd
+
+    - name: Open Kubernetes control plane ports (master only)
+      ansible.posix.firewalld:
+        port: "{{ item }}"
+        permanent: yes
+        state: enabled
+        immediate: yes
+      loop:
+        - 6443/tcp      # Kubernetes API
+        - 2379-2380/tcp # etcd
+        - 10250/tcp     # Kubelet API
+        - 10259/tcp     # kube-scheduler
+        - 10257/tcp     # kube-controller-manager
+      when: inventory_hostname in groups['kube_control_plane']
+
+    - name: Open node ports (all nodes)
+      ansible.posix.firewalld:
+        port: "{{ item }}"
+        permanent: yes
+        state: enabled
+        immediate: yes
+      loop:
+        - 10250/tcp     # Kubelet
+        - 30000-32767/tcp  # NodePort range
+        - 30000-32767/udp  # NodePort UDP
+        - 9090/tcp
+
+    - name: Open Cilium ports (all nodes)
+      ansible.posix.firewalld:
+        port: "{{ item }}"
+        permanent: yes
+        state: enabled
+        immediate: yes
+      loop:
+        - 4240/tcp      # Hubble Relay
+        - 4244/tcp      # Hubble gRPC
+        - 4245/tcp      # Hubble UI
+        - 9962-9964/udp # Hubble metrics
+
+
+  handlers:
+    - name: enable kubelet
+      ansible.builtin.systemd:
+        name: kubelet
+        enabled: yes
+        daemon_reload: yes
+
+    - name: restart containerd
+      ansible.builtin.systemd:
+        name: containerd
+        state: restarted
+
+  
